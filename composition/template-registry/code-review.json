@@ -1,0 +1,12 @@
+{
+  "html": "index.html",
+  "type": "java-code-review",
+  "parser": "none",
+  "renderer": "html",
+  "narrationScenes": [
+    "Start with the method signature. Understand what the callers expect.",
+    "The repository find by ID method returns an Optional user.",
+    "The method can return null. This is a potential risk that requires review.",
+    "Inspect callers and choose a clear contract for absent users."
+  ]
+}

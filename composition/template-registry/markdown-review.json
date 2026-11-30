@@ -1,0 +1,8 @@
+{
+  "html": "markdown-review.html",
+  "type": "source-code-review",
+  "documents": "reviews",
+  "defaultDocument": "java-code-review",
+  "parser": "review",
+  "renderer": "html"
+}

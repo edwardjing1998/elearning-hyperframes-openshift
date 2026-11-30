@@ -1,38 +1,14 @@
 /** Scene-aligned narration derived from the same resolved document as the visual template. */
-import { parseReviewMarkdown } from '../loaders/markdown-loader.mjs';
-import { parseSequenceDiagram } from '../loaders/diagram-loader.mjs';
+import {getParser} from '../loaders/parser-registry.mjs';
 
 export const SCENE_GAP_SECONDS = 0.65;
 export const TAIL_SECONDS = 1;
 const MAX_SCENE_TEXT = 1200;
 
-export function buildNarrationScenes({type, markdown}) {
-  let texts;
-  if (type === 'review') {
-    const data=parseReviewMarkdown(markdown);
-    texts=data.findings.map(f=>`${f.title}. ${f.description}`);
-    texts.push(data.diagramMarkdown
-      ? 'Review the related call sequence and check how the service and repository exchange values.'
-      : 'Code review complete. Verify each finding against the surrounding code and the application contract.');
-  } else if (type === 'sequence' || type === 'kafka') {
-    const parsed=parseSequenceDiagram(markdown);
-    if (type === 'kafka') {
-      if (parsed.messages.length !== 3) throw new Error('Kafka animation needs exactly three messages');
-      texts=[
-        'The producer prepares an event that represents a business change.',
-        `The producer publishes the event. ${parsed.messages[0].label}.`,
-        `The consumer receives and processes the event. ${parsed.messages[1].label}.`,
-        `The flow finishes. ${parsed.messages[2].label}. Acknowledgment behavior depends on the consumer design.`
-      ];
-    } else texts=parsed.messages.map((m,i)=>`Step ${i+1}. ${m.label}.`);
-  } else if (type === 'static') {
-    texts=[
-      'Start with the method signature. Understand what the callers expect.',
-      'The repository find by ID method returns an Optional user.',
-      'The method can return null. This is a potential risk that requires review.',
-      'Inspect callers and choose a clear contract for absent users.'
-    ];
-  } else throw new Error(`Unsupported narration type: ${type}`);
+export function buildNarrationScenes({config, markdown}) {
+  const parser = getParser(config.parser);
+  const texts = config.narrationScenes ?? parser.narrate?.(markdown);
+  if (!Array.isArray(texts) || !texts.length) throw new Error('Provide narrationScenes in the template configuration or explicit narration.text in the render request');
   return texts.map((text,i)=>{
     const trimmed=text.trim();
     if (!trimmed || trimmed.length>MAX_SCENE_TEXT) throw new Error(`Invalid narration in scene ${i+1}`);

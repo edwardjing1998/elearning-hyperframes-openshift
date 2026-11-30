@@ -1,0 +1,8 @@
+{
+  "html": "sequence-diagram.html",
+  "type": "spring-boot",
+  "documents": "diagrams",
+  "defaultDocument": "spring-boot-sequence",
+  "parser": "sequence",
+  "renderer": "html"
+}

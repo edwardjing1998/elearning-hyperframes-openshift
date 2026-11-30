@@ -8,13 +8,16 @@ import { buildNarrationScenes, makeSceneTiming, injectSceneTiming } from '../src
 import { addSceneAudioClips, compositionDuration } from '../src/services/audio-composition.mjs';
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const dirs = {reviewDir:path.join(root,'composition/documents/reviews'), diagramDir:path.join(root,'composition/documents/diagrams')};
+import {loadTemplateRegistry,resolveDocument} from '../src/loaders/document-registry.mjs';
+const composition=path.join(root,'composition');
+const registry=loadTemplateRegistry(composition);
 const templates = {
  'code-review':'index.html', 'markdown-review':'markdown-review.html',
  'kafka-sequence':'kafka-sequence.html', 'sequence-diagram':'sequence-diagram.html'
 };
 for (const [template, filename] of Object.entries(templates)) {
  test(`${template}: scene count equals visual steps and clips start together`,()=>{
-   const scenes=buildNarrationScenes({template,...dirs});
+   const scenes=buildNarrationScenes({config:registry[template],markdown:resolveDocument(composition,registry[template])?.markdown});
    assert.equal(scenes.length, template==='markdown-review'?5:template==='sequence-diagram'?parseSequenceDiagram(fs.readFileSync(path.join(dirs.diagramDir,'spring-boot-sequence.md'),'utf8')).messages.length:4);
    const timings=makeSceneTiming(scenes.map((_,i)=>3+i));
    assert.equal(timings.scenes[0].start,0);

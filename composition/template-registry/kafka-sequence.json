@@ -1,0 +1,8 @@
+{
+  "html": "kafka-sequence.html",
+  "type": "kafka",
+  "documents": "diagrams",
+  "defaultDocument": "kafka-sequence",
+  "parser": "kafka",
+  "renderer": "html"
+}
