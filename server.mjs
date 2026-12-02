@@ -4,11 +4,10 @@ import { handleCaptureApi } from './src/capture/capture-routes.mjs';
 import { handleRecordingApi } from './src/recordings/recording-routes.mjs';
 import { uploadRenderedVideo, validateStorageConfig } from './src/storage/azure-blob-storage.mjs';
 import { synthesizeWav } from './src/speech/azure-speech.mjs';
-import { makeNarration, validateNarrationRequest } from './src/services/narration-builder.mjs';
+import { validateNarrationRequest } from './src/services/narration-builder.mjs';
 import { wavDuration, addNarrationAudio, addSceneAudioClips } from './src/services/audio-composition.mjs';
 import { buildNarrationScenes, makeSceneTiming, injectSceneTiming } from './src/services/scene-narration.mjs';
-import { compileKafkaComposition, parseSequenceDiagram } from './src/loaders/diagram-loader.mjs';
-import { parseReviewMarkdown } from './src/loaders/markdown-loader.mjs';
+import {compileComposition} from './src/loaders/parser-registry.mjs';
 import { loadTemplateRegistry, resolveDocument, listDocuments } from './src/loaders/document-registry.mjs';
 import http from 'node:http';
 import fs from 'node:fs';
@@ -23,24 +22,11 @@ const DATA = process.env.RENDER_DATA_DIR || '/data/jobs';
 const COMPOSITION = path.join(ROOT, 'composition');
 const TEMPLATES_DIR = path.join(COMPOSITION, 'templates');
 const TEMPLATES = loadTemplateRegistry(COMPOSITION);
-function safeJsonForScript(value) {
-  return JSON.stringify(value).replace(/</g,'\\u003c').replace(/>/g,'\\u003e').replace(/&/g,'\\u0026').replace(/\u2028/g,'\\u2028').replace(/\u2029/g,'\\u2029');
-}
 function getCompositionHtml(template, document) {
   const config=TEMPLATES[template];
   if (!config) throw new Error('Unknown template');
-  let html=fs.readFileSync(path.join(TEMPLATES_DIR,config.html),'utf8');
-  if (config.type==='kafka') return compileKafkaComposition(html,document.markdown);
-  if (config.type==='review') {
-    const result=parseReviewMarkdown(document.markdown);
-    if (result.diagramMarkdown) result.diagram=parseSequenceDiagram(result.diagramMarkdown);
-    delete result.diagramMarkdown;
-    return html.replace('{{RENDER_DATA}}',safeJsonForScript(result));
-  }
-  if (config.type==='sequence') {
-    return html.replace('{{RENDER_DATA}}',safeJsonForScript(parseSequenceDiagram(document.markdown)));
-  }
-  return html;
+  const html=fs.readFileSync(path.join(TEMPLATES_DIR,config.html),'utf8');
+  return compileComposition(config,html,document);
 }
 const PORT = Number(process.env.PORT || 8080);
 const API_TOKEN = process.env.RENDER_API_TOKEN || '';
@@ -88,7 +74,7 @@ async function renderNext() {
     let html = getCompositionHtml(job.template, document);
     await fsp.copyFile(path.join(COMPOSITION,'assets','gsap.min.js'),path.join(work,'assets','gsap.min.js'));
     if (job.narration.enabled && !job.narration.text) {
-      const scenes=buildNarrationScenes({type:TEMPLATES[job.template].type,markdown:document?.markdown});
+      const scenes=buildNarrationScenes({config:TEMPLATES[job.template],markdown:document?.markdown});
       const clips=[];
       for (let i=0;i<scenes.length;i++) {
         const file=path.join(work,'assets',`narration-${String(i+1).padStart(3,'0')}.wav`);
@@ -101,7 +87,7 @@ async function renderNext() {
       html=addSceneAudioClips(html,clips,timing);
       writeLog(`[speech] ${clips.length} synchronized scenes, total ${timing.duration.toFixed(2)}s`);
     } else if (job.narration.enabled) {
-      const text = job.narration.text || makeNarration({type:TEMPLATES[job.template].type,markdown:document?.markdown});
+      const text = job.narration.text;
       writeLog(`[speech] Synthesizing ${text.length} characters using configured SPEECH_ENDPOINT and SPEECH_VOICE`);
       const file=path.join(work,'assets','narration.wav');
       await synthesizeWav(text,file);
@@ -197,7 +183,7 @@ http.createServer(async (req,res) => {
     if (route === '/api/recordings/render' || route.startsWith('/api/recording-jobs/')) return handleRecordingApi(req,res,new URL(req.url, 'http://localhost'));
     if (req.method === 'GET' && route === '/api/templates') {
       return sendJson(res,200,{templates:Object.entries(TEMPLATES).map(([name,config])=>({
-        name, type:config.type, default_document:config.defaultDocument??null,
+        name, type:config.type, parser:config.parser, renderer:config.renderer, default_document:config.defaultDocument??null,
         documents:listDocuments(COMPOSITION,config)
       }))});
     }
@@ -229,7 +215,9 @@ http.createServer(async (req,res) => {
           allowed_documents:listDocuments(COMPOSITION,TEMPLATES[template])});
       }
       let narration;
-      try { narration=validateNarrationRequest(config.narration); }
+      try { narration=validateNarrationRequest(config.narration);
+        if (narration.enabled && !narration.text) buildNarrationScenes({config:TEMPLATES[template],markdown:document?.markdown});
+      }
       catch(err) { return sendJson(res,400,{error:err.message}); }
       if (narration.enabled && (process.env.SPEECH_MODE !== 'azure' || !process.env.SPEECH_KEY || !process.env.SPEECH_ENDPOINT))
         return sendJson(res,503,{error:'Azure Speech is not configured (SPEECH_MODE, SPEECH_KEY, SPEECH_ENDPOINT)'});
