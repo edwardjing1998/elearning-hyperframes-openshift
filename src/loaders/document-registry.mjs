@@ -6,6 +6,21 @@ const ID = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,99}$/;
 const FOLDER = /^[a-zA-Z0-9][a-zA-Z0-9_/-]{0,199}$/;
 import {getParser} from './parser-registry.mjs';
 
+export function validateTemplateConfig(name, config) {
+  if (!ID.test(name)) throw new Error(`Invalid template identifier: ${name}`);
+    if (!config || typeof config !== 'object' || Array.isArray(config) || typeof config.type !== 'string' || !ID.test(config.type)) throw new Error(`Invalid template registry entry: ${name}`);
+    if (config.renderer !== 'html') throw new Error(`Unsupported renderer: ${config.renderer}`);
+    const parser = getParser(config.parser);
+    if (config.narrationScenes !== undefined && (!Array.isArray(config.narrationScenes) || !config.narrationScenes.length || config.narrationScenes.length > 100 || config.narrationScenes.some(text => typeof text !== 'string' || !text.trim() || text.length > 1200))) throw new Error(`Invalid narration scenes: ${name}`);
+    const html = config.html;
+    if (typeof html !== 'string' || !/^[a-zA-Z0-9_-]+\.html$/.test(html)) throw new Error(`Invalid HTML template filename: ${name}`);
+    if (parser.requiresDocument) {
+      if (typeof config.documents !== 'string' || !FOLDER.test(config.documents) || config.documents.split('/').some(part => !part || part === '..')) throw new Error(`Invalid document folder for ${name}`);
+      if (typeof config.defaultDocument !== 'string' || !ID.test(config.defaultDocument)) throw new Error(`Invalid default document for ${name}`);
+    }
+  return Object.freeze({...config});
+}
+
 export function loadTemplateRegistry(compositionDir) {
   const directory = path.join(compositionDir, 'template-registry');
   const files = fs.readdirSync(directory, {withFileTypes:true})
@@ -17,17 +32,8 @@ export function loadTemplateRegistry(compositionDir) {
     const name = file.name.slice(0,-5);
     if (!file.isFile() || !ID.test(name)) throw new Error(`Invalid template registry filename: ${file.name}`);
     const config = JSON.parse(fs.readFileSync(path.join(directory,file.name),'utf8'));
-    if (!config || typeof config !== 'object' || Array.isArray(config) || typeof config.type !== 'string' || !ID.test(config.type)) throw new Error(`Invalid template registry entry: ${name}`);
-    if (config.renderer !== 'html') throw new Error(`Unsupported renderer: ${config.renderer}`);
-    const parser = getParser(config.parser);
-    if (config.narrationScenes !== undefined && (!Array.isArray(config.narrationScenes) || !config.narrationScenes.length || config.narrationScenes.length > 100 || config.narrationScenes.some(text => typeof text !== 'string' || !text.trim() || text.length > 1200))) throw new Error(`Invalid narration scenes: ${name}`);
-    const html = config.html;
-    if (typeof html !== 'string' || !/^[a-zA-Z0-9_-]+\.html$/.test(html)) throw new Error(`Invalid HTML template filename: ${name}`);
-    if (!fs.statSync(path.join(compositionDir, 'templates', html)).isFile()) throw new Error(`Template HTML missing: ${html}`);
-    if (parser.requiresDocument) {
-      if (typeof config.documents !== 'string' || !FOLDER.test(config.documents) || config.documents.split('/').includes('..')) throw new Error(`Invalid document folder for ${name}`);
-      if (typeof config.defaultDocument !== 'string' || !ID.test(config.defaultDocument)) throw new Error(`Invalid default document for ${name}`);
-    }
+    validateTemplateConfig(name, config);
+    if (!fs.statSync(path.join(compositionDir, 'templates', config.html)).isFile()) throw new Error(`Template HTML missing: ${config.html}`);
     registry[name] = Object.freeze({...config});
   }
   return Object.freeze(registry);

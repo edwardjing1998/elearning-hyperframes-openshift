@@ -7,6 +7,7 @@ import { synthesizeWav } from './src/speech/azure-speech.mjs';
 import { validateNarrationRequest } from './src/services/narration-builder.mjs';
 import { wavDuration, addNarrationAudio, addSceneAudioClips } from './src/services/audio-composition.mjs';
 import { buildNarrationScenes, makeSceneTiming, injectSceneTiming } from './src/services/scene-narration.mjs';
+import { createAzureContentLoader, ContentError } from './src/loaders/azure-content-loader.mjs';
 import {compileComposition} from './src/loaders/parser-registry.mjs';
 import { loadTemplateRegistry, resolveDocument, listDocuments } from './src/loaders/document-registry.mjs';
 import http from 'node:http';
@@ -35,6 +36,9 @@ validateStorageConfig();
 const jobs = new Map();
 const queue = [];
 let active = false;
+let preparing = 0;
+// Permit only the existing UI deployment to use the authenticated render endpoints.
+const CONTENT_UI_ORIGIN = 'https://jira-client-edward-jing-dev.apps.rm1.0a51.p1.openshiftapps.com';
 
 if (!API_TOKEN || API_TOKEN.length < 20) {
   console.error('RENDER_API_TOKEN is required (minimum 20 characters)');
@@ -55,7 +59,7 @@ function safeAuth(req) {
 }
 function info(job) {
   const { id, status, created_at, finished_at, error } = job;
-  return { job_id:id, template: job.template, document: job.documentId || null, narration_enabled: job.narration.enabled, status, created_at, finished_at, error, storage: job.storage || null, download_url: status === 'completed' ? `/api/jobs/${id}/download` : null };
+  return { job_id:id, template: job.template, document: job.documentId || null, narration_enabled: job.narration.enabled, content_source: job.contentSource, status, created_at, finished_at, error, storage: job.storage || null, download_url: status === 'completed' ? `/api/jobs/${id}/download` : null };
 }
 // Preserve the original single-worker queue, REST paths, and HyperFrames CLI invocation.
 async function renderNext() {
@@ -70,11 +74,12 @@ async function renderNext() {
   const writeLog = (message) => fs.appendFileSync(logPath, String(message) + '\n');
   try {
     await fsp.mkdir(path.join(work,'assets'), {recursive:true});
-    const document = resolveDocument(COMPOSITION,TEMPLATES[job.template],job.documentId);
-    let html = getCompositionHtml(job.template, document);
+    const { config, document } = job.prepared;
+    let html = job.prepared.html;
+    writeLog(`[content] Source: ${job.contentSource}; template: ${job.template}; document: ${job.documentId ?? "none"}`);
     await fsp.copyFile(path.join(COMPOSITION,'assets','gsap.min.js'),path.join(work,'assets','gsap.min.js'));
     if (job.narration.enabled && !job.narration.text) {
-      const scenes=buildNarrationScenes({config:TEMPLATES[job.template],markdown:document?.markdown});
+      const scenes=buildNarrationScenes({config,markdown:document?.markdown});
       const clips=[];
       for (let i=0;i<scenes.length;i++) {
         const file=path.join(work,'assets',`narration-${String(i+1).padStart(3,'0')}.wav`);
@@ -119,7 +124,9 @@ async function renderNext() {
   } catch(err) {
     job.status='failed'; job.error=err.message;
     writeLog(`[error] ${err.message}`);
+    writeLog(`[stack] ${err.stack || String(err)}`);
   } finally {
+    delete job.prepared;
     job.finished_at=new Date().toISOString();
     await fsp.writeFile(path.join(jobRoot,'status.json'),JSON.stringify(info(job),null,2)).catch(()=>{});
     active=false;
@@ -136,7 +143,16 @@ function staticFile(res, file, contentType) {
 }
 
 http.createServer(async (req,res) => {
-  const route = new URL(req.url, 'http://localhost').pathname;
+  const url = new URL(req.url, 'http://localhost');
+  const route = url.pathname;
+  const crossOriginRender = route === '/api/templates' || route === '/api/render' || /^\/api\/jobs\/[0-9a-f-]{36}(?:\/(?:download|log))?$/.test(route);
+  if (crossOriginRender && req.headers.origin === CONTENT_UI_ORIGIN) {
+    res.setHeader('Access-Control-Allow-Origin', CONTENT_UI_ORIGIN);
+    res.setHeader('Vary', 'Origin');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type');
+    if (req.method === 'OPTIONS') { res.writeHead(204); return res.end(); }
+  }
   if (req.method === 'GET' && route === '/healthz') return sendJson(res, 200, { status:'ok' });
   if (req.method === 'GET' && route === '/') return staticFile(res, path.join(ROOT,'public','index.html'), 'text/html; charset=utf-8');
   if (req.method === 'GET' && (route === '/capture-studio' || route === '/capture-studio/'))
@@ -182,6 +198,12 @@ http.createServer(async (req,res) => {
     if (route === '/api/captures' || route === '/api/captures/file') return handleCaptureApi(req,res,new URL(req.url, 'http://localhost'));
     if (route === '/api/recordings/render' || route.startsWith('/api/recording-jobs/')) return handleRecordingApi(req,res,new URL(req.url, 'http://localhost'));
     if (req.method === 'GET' && route === '/api/templates') {
+      const source = url.searchParams.get('content_source') ?? 'local';
+      if (!['local','azure'].includes(source)) return sendJson(res,400,{error:'Invalid content_source'});
+      if (source === 'azure') {
+        try { return sendJson(res,200,await (await createAzureContentLoader()).listTemplates()); }
+        catch (err) { return sendJson(res,err.status || 400,{error:err.message}); }
+      }
       return sendJson(res,200,{templates:Object.entries(TEMPLATES).map(([name,config])=>({
         name, type:config.type, parser:config.parser, renderer:config.renderer, default_document:config.defaultDocument??null,
         documents:listDocuments(COMPOSITION,config)
@@ -203,29 +225,36 @@ http.createServer(async (req,res) => {
       if (!config || typeof config !== 'object' || Array.isArray(config))
         return sendJson(res, 400, {error:'JSON body must be an object'});
       const template = config.template ?? 'code-review';
-      if (!Object.hasOwn(TEMPLATES, template))
-        return sendJson(res, 400, { error:'Unknown template', allowed_templates:Object.keys(TEMPLATES) });
-      const documentId = config.document ?? null;
-      let document;
-      try {
-        document = resolveDocument(COMPOSITION,TEMPLATES[template],documentId);
-        getCompositionHtml(template,document); // Validate before enqueueing.
-      } catch(err) {
-        return sendJson(res,400,{error:'Invalid template source or document',detail:err.message,
-          allowed_documents:listDocuments(COMPOSITION,TEMPLATES[template])});
-      }
+      const contentSource = config.content_source ?? 'local';
+      if (!['local','azure'].includes(contentSource)) return sendJson(res,400,{error:'Invalid content_source'});
+      if (typeof template !== 'string' || !/^[a-z0-9][a-z0-9-]{0,99}$/.test(template)) return sendJson(res,400,{error:'Invalid template identifier'});
+      const requestedDocument = config.document ?? null;
+      if (contentSource === 'local' && !Object.hasOwn(TEMPLATES, template))
+        return sendJson(res, 400, {error:'Unknown template',allowed_templates:Object.keys(TEMPLATES)});
       let narration;
-      try { narration=validateNarrationRequest(config.narration);
-        if (narration.enabled && !narration.text) buildNarrationScenes({config:TEMPLATES[template],markdown:document?.markdown});
-      }
+      try { narration=validateNarrationRequest(config.narration); }
       catch(err) { return sendJson(res,400,{error:err.message}); }
       if (narration.enabled && (process.env.SPEECH_MODE !== 'azure' || !process.env.SPEECH_KEY || !process.env.SPEECH_ENDPOINT))
         return sendJson(res,503,{error:'Azure Speech is not configured (SPEECH_MODE, SPEECH_KEY, SPEECH_ENDPOINT)'});
-      const id = crypto.randomUUID();
-      await fsp.mkdir(path.join(DATA,id), { recursive:true });
-      const job = { id, template, documentId, narration, status:'queued', created_at:new Date().toISOString(), finished_at:null, error:null, storage:null };
-      jobs.set(id, job); queue.push(job); renderNext();
-      return sendJson(res, 202, info(job));
+      if (preparing + queue.length + (active ? 1 : 0) >= 3) return sendJson(res,429,{error:'Renderer busy: max 3 active, queued or preparing jobs'});
+      preparing++;
+      try {
+        let prepared;
+        if (contentSource === 'azure') {
+          prepared = await (await createAzureContentLoader()).prepare(template, requestedDocument);
+        } else {
+          const document = resolveDocument(COMPOSITION,TEMPLATES[template],requestedDocument);
+          prepared = {config:TEMPLATES[template],document,html:getCompositionHtml(template,document)};
+        }
+        if (narration.enabled && !narration.text) buildNarrationScenes({config:prepared.config,markdown:prepared.document?.markdown});
+        const id = crypto.randomUUID();
+        await fsp.mkdir(path.join(DATA,id), { recursive:true });
+        const job = {id,template,documentId:prepared.document?.id ?? null,contentSource,prepared,narration,status:'queued',created_at:new Date().toISOString(),finished_at:null,error:null,storage:null};
+        jobs.set(id,job); queue.push(job); renderNext();
+        return sendJson(res,202,info(job));
+      } catch(err) {
+        return sendJson(res,err instanceof ContentError ? err.status : 400,{error:'Invalid template source or document',detail:err.message});
+      } finally { preparing--; }
     }
     const m = /^\/api\/jobs\/([0-9a-f-]{36})(?:\/(download|log))?$/.exec(route);
     if (m && req.method === 'GET') {
