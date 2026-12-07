@@ -2,6 +2,7 @@ import {handleAgenticApi} from './src/agentic/routes.mjs';
 import { handleNarrationPreviewApi } from './src/speech/narration-preview.mjs';
 import { handleCaptureApi } from './src/capture/capture-routes.mjs';
 import { handleRecordingApi } from './src/recordings/recording-routes.mjs';
+import { createRenderJobStore } from './src/storage/render-job-store.mjs';
 import { uploadRenderedVideo, validateStorageConfig } from './src/storage/azure-blob-storage.mjs';
 import { synthesizeWav } from './src/speech/azure-speech.mjs';
 import { validateNarrationRequest } from './src/services/narration-builder.mjs';
@@ -33,6 +34,7 @@ const PORT = Number(process.env.PORT || 8080);
 const API_TOKEN = process.env.RENDER_API_TOKEN || '';
 // Validate optional Azure Blob settings before accepting render jobs.
 validateStorageConfig();
+const jobStore = await createRenderJobStore();
 const jobs = new Map();
 const queue = [];
 let active = false;
@@ -74,6 +76,7 @@ async function renderNext() {
   const writeLog = (message) => fs.appendFileSync(logPath, String(message) + '\n');
   try {
     await fsp.mkdir(path.join(work,'assets'), {recursive:true});
+    if (jobStore) await jobStore.save(info(job));
     const { config, document } = job.prepared;
     let html = job.prepared.html;
     writeLog(`[content] Source: ${job.contentSource}; template: ${job.template}; document: ${job.documentId ?? "none"}`);
@@ -120,6 +123,8 @@ async function renderNext() {
     job.storage = await uploadRenderedVideo(output, { template: job.template, jobId: job.id });
     if (job.storage) writeLog(`[storage] Uploaded: ${job.storage.container}/${job.storage.blob_name}`);
     else writeLog('[storage] Azure upload disabled; MP4 remains local');
+    job.finished_at=new Date().toISOString();
+    if (jobStore) await jobStore.save(info({...job,status:'completed'}));
     job.status='completed';
   } catch(err) {
     job.status='failed'; job.error=err.message;
@@ -127,7 +132,10 @@ async function renderNext() {
     writeLog(`[stack] ${err.stack || String(err)}`);
   } finally {
     delete job.prepared;
-    job.finished_at=new Date().toISOString();
+    job.finished_at ||= new Date().toISOString();
+    if (jobStore && job.status==='failed') {
+      try { await jobStore.save(info(job)); } catch { console.error('Unable to persist failed render job',job.id); }
+    }
     await fsp.writeFile(path.join(jobRoot,'status.json'),JSON.stringify(info(job),null,2)).catch(()=>{});
     active=false;
     renderNext();
@@ -250,6 +258,9 @@ http.createServer(async (req,res) => {
         const id = crypto.randomUUID();
         await fsp.mkdir(path.join(DATA,id), { recursive:true });
         const job = {id,template,documentId:prepared.document?.id ?? null,contentSource,prepared,narration,status:'queued',created_at:new Date().toISOString(),finished_at:null,error:null,storage:null};
+        if (jobStore) {
+          try { await jobStore.save(info(job)); } catch { return sendJson(res,503,{error:'Unable to persist render job'}); }
+        }
         jobs.set(id,job); queue.push(job); renderNext();
         return sendJson(res,202,info(job));
       } catch(err) {
@@ -258,14 +269,24 @@ http.createServer(async (req,res) => {
     }
     const m = /^\/api\/jobs\/([0-9a-f-]{36})(?:\/(download|log))?$/.exec(route);
     if (m && req.method === 'GET') {
-      const job = jobs.get(m[1]);
-      if (!job) return sendJson(res, 404, { error:'Job missing (jobs are in-memory for this PoC)' });
-      if (!m[2]) return sendJson(res, 200, info(job));
-      if (m[2] === 'log') return staticFile(res, path.join(DATA,job.id,'render.log'), 'text/plain; charset=utf-8');
-      if (job.status !== 'completed') return sendJson(res, 409, { error:'Video not ready' });
-      const outfile=path.join(DATA,job.id,'review.mp4');
-      res.setHeader('content-disposition', `attachment; filename="code-review-${job.id}.mp4"`);
-      return staticFile(res,outfile,'video/mp4');
+      try {
+        const job = jobs.get(m[1]);
+        const record = job && !(jobStore && job.status==='failed' && job.storage)
+          ? info(job) : await jobStore?.find(m[1]);
+        if (!record) return sendJson(res,404,{error:'Job not found'});
+        if (!m[2]) return sendJson(res,200,record);
+        if (m[2]==='log') return staticFile(res,path.join(DATA,record.job_id,'render.log'),'text/plain; charset=utf-8');
+        if (record.status!=='completed') return sendJson(res,409,{error:'Video not ready'});
+        if (jobStore && record.storage) return await jobStore.stream(req,res,record);
+        const outfile=path.join(DATA,record.job_id,'review.mp4');
+        res.setHeader('content-disposition', `attachment; filename="code-review-${record.job_id}.mp4"`);
+        return staticFile(res,outfile,'video/mp4');
+      } catch(err) {
+        if (res.headersSent || res.destroyed) { res.destroy(); return; }
+        if (err.statusCode===404 && err.code==='BlobNotFound') return sendJson(res,404,{error:'Video blob not found'});
+        console.error('Render job storage request failed',m[1],err.code || err.name);
+        return sendJson(res,503,{error:'Render job storage unavailable'});
+      }
     }
     return sendJson(res, 404, { error:'Unknown endpoint' });
   }

@@ -1,0 +1,17 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import { Readable } from 'node:stream';
+import { createRenderJobStore } from '../src/storage/render-job-store.mjs';
+const env={VIDEO_STORAGE_MODE:'azure',AZURE_STORAGE_CONNECTION_STRING:'test',AZURE_STORAGE_CONTAINER:'education',AZURE_STORAGE_PREFIX:'elearning-hyperframes-openshift'};
+const id='5d3d1033-5bbb-40bd-8da2-f372f393f809';
+const template='databricks-delta-table';
+const prefix=env.AZURE_STORAGE_PREFIX;
+const name=`${prefix}/${template}/${id}/final.mp4`;
+const notFound=()=>Object.assign(new Error('missing'),{statusCode:404,code:'BlobNotFound'});
+function fake(){const data=new Map();return {data,client:{async createIfNotExists(){},getBlockBlobClient(n){return {async uploadData(b){data.set(n,b)},async downloadToBuffer(){if(!data.has(n))throw notFound();return data.get(n)}}},getBlobClient(n){return {async getProperties(){if(!data.has(n))throw notFound();return {contentLength:data.get(n).length,etag:'test'}},async download(start,length){return {readableStreamBody:Readable.from([data.get(n).subarray(start,start+length)])}}}},async *listBlobsFlat({prefix}){for(const [name,b] of data)if(name.startsWith(prefix))yield {name,properties:{contentLength:b.length}}}}}}
+const record={job_id:id,template,document:template,status:'queued',narration_enabled:true,content_source:'azure'};
+test('disabled mode preserves local behavior',async()=>assert.equal(await createRenderJobStore({env:{}}),null));
+test('legacy MP4 recovered and indexed without re-render',async()=>{const {data,client}=fake();data.set(name,Buffer.from('0123456789'));const store=await createRenderJobStore({env,containerClient:client});const r=await store.find(id);assert.equal(r.status,'completed');assert.equal(r.storage.blob_name,name);assert.equal(r.document,null);assert.ok(data.has(`${prefix}/render-job-index/${id}.json`));const fresh=await createRenderJobStore({env,containerClient:client});assert.deepEqual(await fresh.find(id),r)});
+test('completed metadata persists; interrupted jobs become failed',async()=>{const {data,client}=fake();const store=await createRenderJobStore({env,containerClient:client});await store.save(record);assert.equal((await store.find(id)).status,'failed');await store.save(record);data.set(name,Buffer.from('video'));assert.equal((await store.find(id)).status,'completed');assert.equal((await store.find(id)).document,template);assert.equal(await store.find('00000000-0000-0000-0000-000000000000'),null)});
+test('stream supports full and partial HTTP responses',async()=>{const {data,client}=fake();data.set(name,Buffer.from('0123456789'));const store=await createRenderJobStore({env,containerClient:client});const r=await store.find(id);const server=http.createServer((req,res)=>store.stream(req,res,r).catch(()=>res.destroy()));await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));try{const url=`http://127.0.0.1:${server.address().port}`;let res=await fetch(url);assert.equal(res.status,200);assert.equal(await res.text(),'0123456789');res=await fetch(url,{headers:{Range:'bytes=2-4'}});assert.equal(res.status,206);assert.equal(res.headers.get('content-range'),'bytes 2-4/10');assert.equal(await res.text(),'234');res=await fetch(url,{headers:{Range:'bytes=20-'}});assert.equal(res.status,416);await res.text();}finally{server.closeAllConnections();await new Promise(resolve=>server.close(resolve));}});
